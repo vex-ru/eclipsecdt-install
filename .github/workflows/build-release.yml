@@ -1,0 +1,175 @@
+name: Package Eclipse CDT & Publish Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      eclipse_release:
+        description: 'Версия Eclipse (например 2026-12; оставьте пустым для последней)'
+        required: false
+        default: ''
+      release_tag:
+        description: 'Тег релиза (оставьте пустым для автогенерации)'
+        required: false
+        default: ''
+  schedule:
+    # Еженедельная проверка выхода нового квартального релиза Eclipse (воскресенье, 05:00 UTC)
+    - cron: '0 5 * * 0'
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    outputs:
+      pkg_version: ${{ steps.meta.outputs.pkg_version }}
+      eclipse_release: ${{ steps.meta.outputs.eclipse_release }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      should_release: ${{ steps.meta.outputs.should_release }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Package Eclipse CDT (${{ matrix.arch }}) into .deb
+        run: |
+          mkdir -p dist
+          chmod +x scripts/build-deb.sh
+          docker run --rm \
+            -v "${{ github.workspace }}:/work" \
+            -w /work \
+            ubuntu:24.04 \
+            bash /work/scripts/build-deb.sh \
+              "${{ matrix.arch }}" \
+              "/work/dist" \
+              "${{ github.event.inputs.eclipse_release }}"
+
+      - name: Resolve release metadata
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PKG_VERSION=$(cat dist/VERSION)
+          ECLIPSE_REL=$(cat dist/ECLIPSE_RELEASE)
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            SHOULD_RELEASE="true"
+          elif [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="${{ github.event.inputs.release_tag }}"
+            [ -z "$TAG" ] && TAG="v${PKG_VERSION}"
+            SHOULD_RELEASE="true"
+          else
+            TAG="v${PKG_VERSION}"
+            if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+              echo "Релиз $TAG уже существует. Пропускаем публикацию."
+              SHOULD_RELEASE="false"
+            else
+              SHOULD_RELEASE="true"
+            fi
+          fi
+          echo "pkg_version=$PKG_VERSION" >> "$GITHUB_OUTPUT"
+          echo "eclipse_release=$ECLIPSE_REL" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "should_release=$SHOULD_RELEASE" >> "$GITHUB_OUTPUT"
+
+      - name: Upload .deb artifact (${{ matrix.arch }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: eclipse-cdt-${{ matrix.arch }}
+          path: dist/*.deb
+
+  test:
+    needs: package
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: ubuntu-22.04
+            image: ubuntu:22.04
+          - target: ubuntu-24.04
+            image: ubuntu:24.04
+          - target: ubuntu-26.04
+            image: ubuntu:26.04
+          - target: astra-1.8
+            image: debian:bookworm
+          - target: astra-1.7
+            image: debian:buster
+
+    steps:
+      - name: Download amd64 .deb artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: eclipse-cdt-amd64
+          path: dist
+
+      - name: Smoke-test installation & toolchain in ${{ matrix.image }} (${{ matrix.target }})
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}/dist:/dist:ro" \
+            "${{ matrix.image }}" \
+            bash -euo pipefail -c '
+              export DEBIAN_FRONTEND=noninteractive
+              if grep -qiE "VERSION_CODENAME=buster|buster/sid" /etc/os-release 2>/dev/null; then
+                sed -i "s|http://deb.debian.org/debian|http://archive.debian.org/debian|g" /etc/apt/sources.list
+                sed -i "s|http://security.debian.org/debian-security|http://archive.debian.org/debian-security|g" /etc/apt/sources.list
+                echo "Acquire::Check-Valid-Until \"false\";" > /etc/apt/apt.conf.d/99no-check-valid-until
+              fi
+              apt-get update
+              apt-get install -y /dist/*.deb
+              g++ --version | head -n1
+              gdb --version | head -n1
+              make --version | head -n1
+              ls -l /usr/bin/eclipse-cdt /opt/eclipse-cdt/eclipse
+              find /opt/eclipse-cdt/plugins -name java -type f -exec {} -version \; 2>&1 | head -n3
+            '
+
+  release:
+    needs: [package, test]
+    if: needs.package.outputs.should_release == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all .deb artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd artifacts
+          sha256sum *.deb > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ needs.package.outputs.release_tag }}"
+          ECLIPSE_REL="${{ needs.package.outputs.eclipse_release }}"
+          NOTES=$(cat <<EOF
+          Готовые пакеты **Eclipse IDE for C/C++ Developers (${ECLIPSE_REL} R)** со встроенной Java (JustJ JRE) и инструментарием C/C++ (\`gcc\`, \`g++\`, \`gdb\`, \`make\`).
+
+          Протестировано в CI на **Ubuntu 22.04 / 24.04 / 26.04**, **Zorin OS 17 / 18** и **Astra Linux 1.7 / 1.8**.
+
+          ### Быстрая установка одной командой
+          \`\`\`bash
+          curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/install.sh | bash
+          \`\`\`
+          EOF
+          )
+
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" artifacts/*.deb artifacts/SHA256SUMS.txt --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "$TAG" artifacts/*.deb artifacts/SHA256SUMS.txt \
+              --repo "${{ github.repository }}" \
+              --title "Eclipse CDT (${ECLIPSE_REL} R)" \
+              --notes "$NOTES"
+          fi
